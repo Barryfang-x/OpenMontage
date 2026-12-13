@@ -6,7 +6,6 @@ Plan how each localized deliverable will handle timing, visible speech, subtitle
 
 ## Reference Inputs
 
-- `docs/localization-dubbing-best-practices.md`
 - `skills/creative/video-editing.md`
 
 ## Process
@@ -63,3 +62,12 @@ Recommended metadata keys:
 - Assuming dubbed audio will fit the source timing exactly.
 - Choosing lip sync for every shot instead of only the shots that justify it.
 - Forgetting about baked-in text until compose time.
+
+---
+
+## Gate Reminder (Binding)
+
+This stage gates on human approval (`human_approval_default: true`). After review passes:
+checkpoint with `status="awaiting_human"`, present the summary (the Backlot board renders
+the artifact), and **END YOUR TURN**. Do not start the next stage in the same response.
+Approval is per-gate — an earlier "go ahead" does not cover this gate.

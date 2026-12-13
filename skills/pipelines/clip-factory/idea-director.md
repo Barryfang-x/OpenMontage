@@ -14,7 +14,6 @@ Per AGENT_GUIDE.md → "Present Both Composition Runtimes (HARD RULE)": do NOT s
 
 ## Reference Inputs
 
-- `docs/clip-factory-best-practices.md`
 - `skills/creative/short-form.md`
 - `skills/creative/video-editing.md`
 
@@ -102,3 +101,12 @@ Recommended metadata keys:
 - Assuming every source can produce vertical clips cleanly.
 - Treating all clips as interchangeable instead of intentionally varied.
 - Starting extraction without defining what "good" means for this batch.
+
+---
+
+## Gate Reminder (Binding)
+
+This stage gates on human approval (`human_approval_default: true`). After review passes:
+checkpoint with `status="awaiting_human"`, present the summary (the Backlot board renders
+the artifact), and **END YOUR TURN**. Do not start the next stage in the same response.
+Approval is per-gate — an earlier "go ahead" does not cover this gate.

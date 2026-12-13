@@ -24,6 +24,10 @@ from tools.base_tool import (
     ToolStatus,
     ToolTier,
 )
+from tools.google_credentials import (
+    get_access_token,
+    service_account_configured,
+)
 
 
 class GoogleTTS(BaseTool):
@@ -39,9 +43,12 @@ class GoogleTTS(BaseTool):
 
     dependencies = []
     install_instructions = (
-        "Set GOOGLE_API_KEY to your Google Cloud API key with Text-to-Speech enabled.\n"
+        "Auth option A — TTS-only API key: set GOOGLE_TTS_API_KEY.\n"
+        "  GOOGLE_API_KEY or GEMINI_API_KEY remain supported for broader Google setups.\n"
+        "  Google Cloud API key with Text-to-Speech enabled.\n"
         "  Enable the API at https://console.cloud.google.com/apis/library/texttospeech.googleapis.com\n"
-        "  Or use GOOGLE_APPLICATION_CREDENTIALS for service account auth."
+        "Auth option B — service account: set GOOGLE_APPLICATION_CREDENTIALS to the\n"
+        "  path of a service-account JSON key (needs the 'google-auth' package)."
     )
     fallback = "openai_tts"
     fallback_tools = ["openai_tts", "elevenlabs_tts", "piper_tts"]
@@ -75,21 +82,30 @@ class GoogleTTS(BaseTool):
         "required": ["text"],
         "properties": {
             "text": {"type": "string", "description": "Text to convert to speech"},
+            "input_type": {
+                "type": "string",
+                "default": "text",
+                "enum": ["text", "ssml"],
+                "description": "Set to 'ssml' when text contains SSML tags such as <speak> or <break>.",
+            },
             "voice": {
                 "type": "string",
                 "default": "en-US-Chirp3-HD-Orus",
                 "description": "Voice name. Default tier is Chirp 3 HD (2024, most natural). Examples: en-US-Chirp3-HD-Orus (male, rich/cinematic), en-US-Chirp3-HD-Aoede (female, warm). Legacy tiers: en-US-Studio-O, en-US-Neural2-D, en-US-Journey-D.",
             },
+            "voice_id": {
+                "type": "string",
+                "description": "Alias for 'voice' — accepted so tts_selector's provider-agnostic voice_id passes through. 'voice' wins when both are set.",
+            },
             "language_code": {
                 "type": "string",
-                "default": "en-US",
-                "description": "BCP-47 language code (e.g. en-US, es-ES, ja-JP, fr-FR)",
+                "description": "BCP-47 language code (e.g. en-US, es-ES, ja-JP, fr-FR). Defaults to the locale prefix of the voice name (e.g. ja-JP for ja-JP-Chirp3-HD-Kore), falling back to en-US.",
             },
             "speaking_rate": {
                 "type": "number",
                 "default": 1.0,
                 "minimum": 0.25,
-                "maximum": 4.0,
+                "maximum": 2.0,
                 "description": "Speaking speed. 1.0 = normal, 0.5 = half speed, 2.0 = double speed",
             },
             "pitch": {
@@ -112,8 +128,18 @@ class GoogleTTS(BaseTool):
     resource_profile = ResourceProfile(
         cpu_cores=1, ram_mb=256, vram_mb=0, disk_mb=50, network_required=True
     )
-    retry_policy = RetryPolicy(max_retries=2, retryable_errors=["rate_limit", "timeout"])
-    idempotency_key_fields = ["text", "voice", "language_code", "speaking_rate", "pitch"]
+    retry_policy = RetryPolicy(
+        max_retries=2, retryable_errors=["rate_limit", "timeout"]
+    )
+    idempotency_key_fields = [
+        "text",
+        "input_type",
+        "voice",
+        "voice_id",
+        "language_code",
+        "speaking_rate",
+        "pitch",
+    ]
     side_effects = ["writes audio file to output_path", "calls Google Cloud TTS API"]
     user_visible_verification = ["Listen to generated audio for natural speech quality"]
 
@@ -127,10 +153,16 @@ class GoogleTTS(BaseTool):
     }
 
     def _get_api_key(self) -> str | None:
-        return os.environ.get("GOOGLE_API_KEY") or os.environ.get("GEMINI_API_KEY")
+        return (
+            os.environ.get("GOOGLE_TTS_API_KEY")
+            or os.environ.get("GOOGLE_API_KEY")
+            or os.environ.get("GEMINI_API_KEY")
+        )
 
     def get_status(self) -> ToolStatus:
-        if self._get_api_key() or os.environ.get("GOOGLE_APPLICATION_CREDENTIALS"):
+        # Available via either an API key or a service-account JSON. Both paths
+        # are honoured by execute() — so this no longer over-reports.
+        if self._get_api_key() or service_account_configured():
             return ToolStatus.AVAILABLE
         return ToolStatus.UNAVAILABLE
 
@@ -141,10 +173,18 @@ class GoogleTTS(BaseTool):
         """Check if voice requires the v1beta1 endpoint."""
         return any(prefix in voice for prefix in self._BETA_VOICE_PREFIXES)
 
+    @staticmethod
+    def _locale_from_voice(voice_name: str) -> str:
+        """Derive the BCP-47 locale from a voice name like ja-JP-Chirp3-HD-Kore."""
+        import re
+
+        match = re.match(r"^([a-z]{2,3}-[A-Z]{2})-", voice_name)
+        return match.group(1) if match else "en-US"
+
     def estimate_cost(self, inputs: dict[str, Any]) -> float:
         text = inputs.get("text", "")
         char_count = len(text)
-        voice = inputs.get("voice", "en-US-Chirp3-HD-Orus")
+        voice = inputs.get("voice") or inputs.get("voice_id") or "en-US-Chirp3-HD-Orus"
         # Pricing per million characters (approximate)
         if "Chirp3-HD" in voice:
             rate_per_char = 0.000030  # $30/1M chars
@@ -159,35 +199,77 @@ class GoogleTTS(BaseTool):
         return round(char_count * rate_per_char, 4)
 
     def execute(self, inputs: dict[str, Any]) -> ToolResult:
+        # Prefer an API key (cheapest path); otherwise mint a Bearer token from
+        # the service-account JSON. This is what makes
+        # GOOGLE_APPLICATION_CREDENTIALS actually work for TTS.
         api_key = self._get_api_key()
+        bearer_token: str | None = None
         if not api_key:
-            return ToolResult(
-                success=False,
-                error="No Google API key found. " + self.install_instructions,
-            )
+            if service_account_configured():
+                try:
+                    bearer_token, _ = get_access_token()
+                except RuntimeError as exc:
+                    return ToolResult(success=False, error=str(exc))
+            else:
+                return ToolResult(
+                    success=False,
+                    error="No Google credentials found. " + self.install_instructions,
+                )
 
         start = time.time()
         try:
-            result = self._generate(inputs, api_key)
+            result = self._generate(inputs, api_key=api_key, bearer_token=bearer_token)
         except Exception as exc:
-            return ToolResult(success=False, error=f"Google TTS failed: {exc}")
+            safe_error = str(exc)
+            for credential in (api_key, bearer_token):
+                if credential:
+                    safe_error = safe_error.replace(credential, "[REDACTED]")
+            return ToolResult(success=False, error=f"Google TTS failed: {safe_error}")
 
         result.duration_seconds = round(time.time() - start, 2)
         result.cost_usd = self.estimate_cost(inputs)
         return result
 
-    def _generate(self, inputs: dict[str, Any], api_key: str) -> ToolResult:
+    def _generate(
+        self,
+        inputs: dict[str, Any],
+        api_key: str | None = None,
+        bearer_token: str | None = None,
+    ) -> ToolResult:
         import requests
 
         text = inputs["text"]
-        voice_name = inputs.get("voice", "en-US-Chirp3-HD-Orus")
-        language_code = inputs.get("language_code", "en-US")
+        input_type = inputs.get("input_type", "text")
+        voice_name = inputs.get("voice") or inputs.get("voice_id") or "en-US-Chirp3-HD-Orus"
+        language_code = inputs.get("language_code") or self._locale_from_voice(voice_name)
         speaking_rate = inputs.get("speaking_rate", 1.0)
         pitch = inputs.get("pitch", 0.0)
         audio_encoding = inputs.get("audio_encoding", "MP3")
 
+        if not 0.25 <= speaking_rate <= 2.0:
+            return ToolResult(
+                success=False,
+                error="Google TTS speaking_rate must be between 0.25 and 2.0.",
+            )
+        if not -20.0 <= pitch <= 20.0:
+            return ToolResult(
+                success=False,
+                error="Google TTS pitch must be between -20.0 and 20.0 semitones.",
+            )
+
+        if input_type == "ssml":
+            stripped = text.strip()
+            ssml = (
+                stripped
+                if stripped.startswith("<speak")
+                else f"<speak>{stripped}</speak>"
+            )
+            synthesis_input = {"ssml": ssml}
+        else:
+            synthesis_input = {"text": text}
+
         payload = {
-            "input": {"text": text},
+            "input": synthesis_input,
             "voice": {
                 "languageCode": language_code,
                 "name": voice_name,
@@ -203,10 +285,15 @@ class GoogleTTS(BaseTool):
         api_version = "v1beta1" if self._needs_beta_api(voice_name) else "v1"
         url = f"https://texttospeech.googleapis.com/{api_version}/text:synthesize"
 
+        headers = {"Content-Type": "application/json"}
+        if bearer_token:
+            headers["Authorization"] = f"Bearer {bearer_token}"
+        elif api_key:
+            headers["x-goog-api-key"] = api_key
+
         response = requests.post(
             url,
-            headers={"Content-Type": "application/json"},
-            params={"key": api_key},
+            headers=headers,
             json=payload,
             timeout=120,
         )
@@ -226,6 +313,7 @@ class GoogleTTS(BaseTool):
                 "voice": voice_name,
                 "language_code": language_code,
                 "text_length": len(text),
+                "input_type": input_type,
                 "output": str(output_path),
                 "format": audio_encoding,
                 "speaking_rate": speaking_rate,

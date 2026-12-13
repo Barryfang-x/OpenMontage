@@ -14,7 +14,6 @@ Per AGENT_GUIDE.md → "Present Both Composition Runtimes (HARD RULE)": surface 
 
 ## Reference Inputs
 
-- `docs/podcast-repurposing-best-practices.md`
 - `skills/creative/short-form.md`
 - `skills/creative/long-form.md`
 
@@ -90,3 +89,12 @@ Use `brief.metadata` for the richer podcast-specific contract:
 - Treating audio-only and video-podcast sources as the same production problem.
 - Planning too many deliverables from a weak episode.
 - Promising a rich full-episode visual treatment without the assets to support it.
+
+---
+
+## Gate Reminder (Binding)
+
+This stage gates on human approval (`human_approval_default: true`). After review passes:
+checkpoint with `status="awaiting_human"`, present the summary (the Backlot board renders
+the artifact), and **END YOUR TURN**. Do not start the next stage in the same response.
+Approval is per-gate — an earlier "go ahead" does not cover this gate.

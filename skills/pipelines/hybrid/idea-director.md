@@ -21,7 +21,6 @@ A `render_runtime_selection` decision with only one runtime in `options_consider
 
 ## Reference Inputs
 
-- `docs/hybrid-video-best-practices.md`
 - `skills/creative/storytelling.md`
 - `skills/creative/video-editing.md`
 
@@ -84,3 +83,12 @@ Recommended metadata keys:
 - Calling everything hybrid without defining a primary medium.
 - Planning support layers before understanding the source.
 - Treating optional generated inserts as guaranteed.
+
+---
+
+## Gate Reminder (Binding)
+
+This stage gates on human approval (`human_approval_default: true`). After review passes:
+checkpoint with `status="awaiting_human"`, present the summary (the Backlot board renders
+the artifact), and **END YOUR TURN**. Do not start the next stage in the same response.
+Approval is per-gate — an earlier "go ahead" does not cover this gate.

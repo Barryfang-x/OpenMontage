@@ -9,6 +9,7 @@ from __future__ import annotations
 import importlib
 import inspect
 import pkgutil
+from collections.abc import Iterable
 from types import ModuleType
 from typing import Any, Optional
 
@@ -91,6 +92,7 @@ class ToolRegistry:
         env_path = Path(__file__).resolve().parent.parent / ".env"
         if not env_path.is_file():
             return
+        import re
         with open(env_path, encoding="utf-8", errors="ignore") as f:
             for line in f:
                 line = line.strip()
@@ -98,8 +100,20 @@ class ToolRegistry:
                     continue
                 key, _, value = line.partition("=")
                 key = key.strip()
-                value = value.strip().strip("'\"")
-                if key and key not in os.environ:
+                value = value.strip()
+                # Quoted value: take the content inside the quotes verbatim.
+                if value[:1] in ("'", '"'):
+                    quote = value[0]
+                    end = value.find(quote, 1)
+                    value = value[1:end] if end != -1 else value[1:]
+                else:
+                    # Strip an inline comment ('#' at line start or after
+                    # whitespace) so "KEY=   # note" yields "" not "# note".
+                    match = re.search(r"(^|\s)#", value)
+                    if match:
+                        value = value[: match.start()]
+                    value = value.strip()
+                if key and (key not in os.environ or not os.environ[key].strip()):
                     os.environ[key] = value
 
     def discover(self, package_name: str = "tools") -> list[str]:
@@ -140,6 +154,42 @@ class ToolRegistry:
     def get_by_capability(self, capability: str) -> list[BaseTool]:
         """Get all tools registered for a top-level capability family."""
         return [t for t in self._tools.values() if t.capability == capability]
+
+    def capability_coverage(self, tool_names: Iterable[str]) -> dict[str, dict[str, int]]:
+        """Count available concrete providers for capabilities touched by tools.
+
+        Selector tools identify a capability but are excluded from its provider
+        totals. Unknown tool names are ignored so stale optional manifest entries
+        do not hide coverage for tools that are still registered.
+        """
+        self.ensure_discovered()
+        capabilities = {
+            tool.capability
+            for name in tool_names
+            if (tool := self._tools.get(name)) is not None
+        }
+        coverage: dict[str, dict[str, int]] = {}
+        for capability in sorted(capabilities):
+            providers = [
+                tool
+                for tool in self._tools.values()
+                if tool.capability == capability and tool.provider != "selector"
+            ]
+            coverage[capability] = {
+                "available": sum(
+                    tool.get_status() == ToolStatus.AVAILABLE for tool in providers
+                ),
+                "total": len(providers),
+            }
+        return coverage
+
+    def uncovered_capabilities(self, tool_names: Iterable[str]) -> list[str]:
+        """Return touched capability families with no available provider."""
+        return [
+            capability
+            for capability, counts in self.capability_coverage(tool_names).items()
+            if counts["available"] == 0
+        ]
 
     def get_by_provider(self, provider: str) -> list[BaseTool]:
         """Get all tools backed by a specific provider."""
@@ -269,6 +319,7 @@ class ToolRegistry:
                 "provider": tool.provider,
                 "runtime": tool.runtime.value,
                 "best_for": tool.best_for,
+                "dependencies": info.get("dependencies", []),
                 "install_instructions": tool.install_instructions,
                 "status": status.value,
             }
@@ -278,6 +329,10 @@ class ToolRegistry:
                 "render_engines",
                 "remotion_note",
                 "provider_matrix",
+                "setup_offer",
+                "operation_statuses",
+                "resource_profiles",
+                "resource_profile_note",
             ):
                 if extra_key in info:
                     entry[extra_key] = info[extra_key]
@@ -353,6 +408,15 @@ class ToolRegistry:
             for reason in rc.get("reasons") or []:
                 runtime_warnings.append(f"hyperframes: {reason}")
 
+        diagram_gen = self._tools.get("diagram_gen")
+        if diagram_gen is not None:
+            operation_statuses = diagram_gen.get_info().get("operation_statuses") or {}
+            if operation_statuses.get("mermaid") != "available":
+                runtime_warnings.append(
+                    "diagram_gen: Mermaid CLI (mmdc) is unavailable; install with "
+                    "npm install -g @mermaid-js/mermaid-cli"
+                )
+
         # Capabilities rollup (configured/total + provider lists).
         # When a provider has multiple tools (e.g. seedance-fal and
         # seedance-replicate both reporting provider="seedance"), a
@@ -385,6 +449,40 @@ class ToolRegistry:
         setup_offers: list[dict[str, Any]] = []
         for cap, bucket in menu.items():
             for entry in bucket.get("unavailable", []):
+                offer = entry.get("setup_offer")
+                if offer:
+                    setup_offers.append(
+                        {
+                            "capability": cap,
+                            "tool": entry.get("name"),
+                            "provider": entry.get("provider"),
+                            "runtime": entry.get("runtime"),
+                            "install_instructions": entry.get("install_instructions") or "",
+                            **offer,
+                        }
+                    )
+                    continue
+
+                env_vars = [
+                    dep[4:]
+                    for dep in entry.get("dependencies", [])
+                    if isinstance(dep, str) and dep.startswith("env:")
+                ]
+                if env_vars:
+                    setup_offers.append(
+                        {
+                            "capability": cap,
+                            "tool": entry.get("name"),
+                            "provider": entry.get("provider"),
+                            "runtime": entry.get("runtime"),
+                            "kind": "env_var",
+                            "fix_complexity": "1-minute env-var",
+                            "env_vars": env_vars,
+                            "install_instructions": entry.get("install_instructions") or "",
+                        }
+                    )
+                    continue
+
                 hint = entry.get("install_instructions") or ""
                 # Heuristic: 1-minute fixes mention an env var or API key.
                 if any(k in hint.lower() for k in ["api key", "env", "_key=", "_api"]):
@@ -393,8 +491,15 @@ class ToolRegistry:
                             "capability": cap,
                             "tool": entry.get("name"),
                             "provider": entry.get("provider"),
+                            "runtime": entry.get("runtime"),
                             "install_instructions": hint,
                         }
+                    )
+
+            for entry in bucket.get("available", []) + bucket.get("unavailable", []):
+                if entry.get("resource_profile_note"):
+                    runtime_warnings.append(
+                        f"{entry.get('name')}: {entry.get('resource_profile_note')}"
                     )
 
         result = {

@@ -32,7 +32,7 @@ class PixabayVideo(BaseTool):
     determinism = Determinism.DETERMINISTIC
     runtime = ToolRuntime.API
 
-    dependencies = []
+    dependencies = ["env:PIXABAY_API_KEY"]
     install_instructions = (
         "Set PIXABAY_API_KEY to your Pixabay API key.\n"
         "  Get one free at https://pixabay.com/api/docs/"
@@ -107,15 +107,13 @@ class PixabayVideo(BaseTool):
     user_visible_verification = ["Watch downloaded clip to verify it matches the intended scene"]
 
     def get_status(self) -> ToolStatus:
-        if os.environ.get("PIXABAY_API_KEY"):
-            return ToolStatus.AVAILABLE
-        return ToolStatus.UNAVAILABLE
+        return super().get_status()
 
     def estimate_cost(self, inputs: dict[str, Any]) -> float:
         return 0.0
 
     def execute(self, inputs: dict[str, Any]) -> ToolResult:
-        api_key = os.environ.get("PIXABAY_API_KEY")
+        api_key = os.environ.get("PIXABAY_API_KEY", "").strip()
         if not api_key:
             return ToolResult(
                 success=False,
@@ -130,7 +128,8 @@ class PixabayVideo(BaseTool):
         params: dict[str, Any] = {
             "key": api_key,
             "q": query,
-            "per_page": inputs.get("per_page", 5),
+            # Pixabay rejects per_page outside 3-200 with HTTP 400
+            "per_page": max(3, min(inputs.get("per_page", 5), 200)),
             "page": inputs.get("page", 1),
             "safesearch": str(inputs.get("safesearch", True)).lower(),
         }
